@@ -5,7 +5,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Why an input or output folder could not be used.
 #[derive(Debug)]
@@ -194,28 +194,88 @@ pub fn validate_input_dir(raw: &str) -> Result<PathBuf, PathError> {
     Ok(path)
 }
 
-/// The output folder is created if missing and must be writable.
-pub fn validate_output_dir(raw: &str) -> Result<PathBuf, PathError> {
+/// Resolve an output path without writing to it, including a not-yet-created
+/// leaf below an existing directory. Existing ancestors are canonicalized,
+/// so a symlink alias cannot hide a path inside the input.
+pub(crate) fn resolve_destination(path: &Path) -> io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A dangling symlink is not a missing directory to create.
+            match path.symlink_metadata() {
+                Ok(_) => return Err(error),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let name = path.file_name().ok_or(error)?;
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            Ok(resolve_destination(parent)?.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Reject paths that would touch the input before creating the output or
+/// performing a write probe, including aliases of the working/result folders.
+fn ensure_output_is_separate(path: &Path, input: &Path) -> Result<(), PathError> {
+    let shown = path.display().to_string();
+    let input = input.canonicalize().map_err(|e| classify(&e, &input.display().to_string()))?;
+    let output = resolve_destination(path).map_err(|e| classify(&e, &shown))?;
+    let error = || PathError::NotAccessible(
+        shown.clone(),
+        "The output and MetaSort folders must not overlap the input folder".to_string(),
+    );
+
+    if output.starts_with(&input) {
+        return Err(error());
+    }
+    for folder in ["MetaSort_temp", "MetaSort_Output"] {
+        let target = resolve_destination(&output.join(folder)).map_err(|e| classify(&e, &shown))?;
+        if target.starts_with(&input) || input.starts_with(&target) {
+            return Err(error());
+        }
+    }
+    Ok(())
+}
+
+/// The output folder is created if missing and must be writable and separate
+/// from the input.
+pub fn validate_output_dir(raw: &str, input: &Path) -> Result<PathBuf, PathError> {
     if raw.trim().is_empty() {
         return Err(PathError::Empty);
     }
-    let cleaned = normalize_path_input(raw);
-    let mut path = PathBuf::from(&cleaned);
-    if !path.exists() && !PathBuf::from(raw.trim()).exists() {
-        let shown = path.display().to_string();
-        fs::create_dir_all(&path).map_err(|e| classify(&e, &shown))?;
-    } else if !path.exists() {
-        path = PathBuf::from(raw.trim());
+    let mut path = PathBuf::from(normalize_path_input(raw));
+    let raw_path = PathBuf::from(raw.trim());
+    if !path.exists() && raw_path.exists() {
+        path = raw_path;
     }
     let shown = path.display().to_string();
+    if path.exists() && !path.is_dir() {
+        return Err(PathError::NotADirectory(shown));
+    }
+    ensure_output_is_separate(&path, input)?;
+    if !path.exists() {
+        fs::create_dir_all(&path).map_err(|e| classify(&e, &shown))?;
+    }
     if !path.is_dir() {
         return Err(PathError::NotADirectory(shown));
     }
-    // Prove we can write here (catches read-only drives before any work starts).
-    let probe = path.join(".metasort_write_test");
-    fs::File::create(&probe).map_err(|e| classify(&e, &shown))?;
-    let _ = fs::remove_file(&probe);
-    Ok(path)
+
+    // Prove we can write without truncating, following or removing any
+    // existing file that happens to have the probe name.
+    let mut index = 0u64;
+    loop {
+        let probe = path.join(format!(".metasort_write_test_{}_{}", std::process::id(), index));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => {
+                drop(file);
+                fs::remove_file(probe).map_err(|e| classify(&e, &shown))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => index += 1,
+            Err(e) => return Err(classify(&e, &shown)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -302,9 +362,68 @@ mod tests {
     fn output_dir_is_created_and_writable() {
         let base = temp_dir("out");
         let out = base.join("New Folder With Spaces");
-        let got = validate_output_dir(&out.to_string_lossy()).unwrap();
+        let input = base.join("Takeout");
+        fs::create_dir(&input).unwrap();
+        let got = validate_output_dir(&out.to_string_lossy(), &input).unwrap();
         assert!(got.is_dir());
-        assert!(!got.join(".metasort_write_test").exists());
+        assert_eq!(fs::read_dir(&got).unwrap().count(), 0);
         let _ = fs::remove_dir_all(base);
     }
+
+    #[test]
+    fn rejects_input_and_new_child_before_any_writes() {
+        let base = temp_dir("nested_output");
+        let input = base.join("Takeout");
+        fs::create_dir(&input).unwrap();
+        let marker = input.join(".metasort_write_test");
+        fs::write(&marker, b"source marker").unwrap();
+        for output in [input.clone(), input.join("missing/new")] {
+            assert!(matches!(
+                validate_output_dir(&output.to_string_lossy(), &input),
+                Err(PathError::NotAccessible(_, _))
+            ));
+        }
+        assert_eq!(fs::read(marker).unwrap(), b"source marker");
+        assert_eq!(fs::read_dir(&input).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rejects_output_and_working_folder_aliases_to_input() {
+        let base = temp_dir("output_alias");
+        let input = base.join("Takeout");
+        let output = base.join("output");
+        fs::create_dir(&input).unwrap();
+        fs::create_dir(&output).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&input, &alias).unwrap();
+        assert!(validate_output_dir(&alias.join("new").to_string_lossy(), &input).is_err());
+        assert_eq!(fs::read_dir(&input).unwrap().count(), 0);
+
+        for folder in ["MetaSort_temp", "MetaSort_Output"] {
+            let link = output.join(folder);
+            std::os::unix::fs::symlink(&input, &link).unwrap();
+            assert!(validate_output_dir(&output.to_string_lossy(), &input).is_err());
+            assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
+            fs::remove_file(link).unwrap();
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn write_probe_preserves_preexisting_same_name() {
+        let base = temp_dir("probe");
+        let input = base.join("Takeout");
+        let output = base.join("output");
+        fs::create_dir(&input).unwrap();
+        fs::create_dir(&output).unwrap();
+        let marker = output.join(format!(".metasort_write_test_{}_0", std::process::id()));
+        fs::write(&marker, b"keep this").unwrap();
+        validate_output_dir(&output.to_string_lossy(), &input).unwrap();
+        assert_eq!(fs::read(marker).unwrap(), b"keep this");
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(base);
+    }
+
 }

@@ -12,9 +12,10 @@ mod filename_date_guess;
 mod platform;
 mod path_utils;
 mod ui;
+mod working_copy;
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::fs;
 use walkdir;
 use fs_extra;
@@ -45,10 +46,10 @@ fn prompt_input_dir(message: &str) -> PathBuf {
 }
 
 /// Ask for the output folder (created if missing) until a writable one is given.
-fn prompt_output_dir(message: &str) -> PathBuf {
+fn prompt_output_dir(message: &str, input_dir: &Path) -> PathBuf {
     loop {
         println!("{}", message);
-        match path_utils::validate_output_dir(&read_line_or_exit()) {
+        match path_utils::validate_output_dir(&read_line_or_exit(), input_dir) {
             Ok(path) => return path,
             Err(e) => {
                 MetaSortUI::print_error(&e.to_string());
@@ -110,7 +111,7 @@ fn main() {
     }
 
     // Prompt for output folder
-    let output_dir = prompt_output_dir("\n📁 Please specify the output folder where MetaSort should work (originals will be untouched):");
+    let output_dir = prompt_output_dir("\n📁 Please specify the output folder where MetaSort should work (originals will be untouched):", &input_path);
     let temp_dir = output_dir.join("MetaSort_temp");
 
     // Ask if WhatsApp/Screenshots should be separated (before processing begins)
@@ -144,13 +145,16 @@ fn main() {
     let total_files = count_files_in_directory(&input_dir);
     ui.start_main_progress(total_files as u64, "Copying files");
     
-    let mut copy_options = fs_extra::dir::CopyOptions::new();
-    copy_options.copy_inside = true;
-    if let Err(e) = fs_extra::dir::copy(&input_dir, &temp_dir, &copy_options) {
-        MetaSortUI::print_error(&format!("Failed to copy input folder to {}: {}", temp_dir.display(), e));
-        return;
-    }
-    
+    let stats = match working_copy::copy_input_to_working_dir(&input_path, &temp_dir) {
+        Ok(stats) => stats,
+        Err(error) => {
+            ui.finish_progress("Copy stopped");
+            MetaSortUI::print_error(&format!("Cannot prepare working directory {}: {}", temp_dir.display(), error));
+            MetaSortUI::print_info("No further processing was started. Choose a different output folder if a previous working directory exists.");
+            std::process::exit(1);
+        }
+    };
+    MetaSortUI::print_info(&format!("Copied {} files; skipped {} AppleDouble metadata files.", stats.copied, stats.skipped_appledouble));
     ui.finish_progress("Copy complete!");
     MetaSortUI::print_success(&format!("All processing will happen in: {}", temp_dir.display()));
 
@@ -238,7 +242,7 @@ fn count_files(dir: &PathBuf) -> usize {
     walkdir::WalkDir::new(dir)
         .into_iter()
         .filter_map(Result::ok)
-        .filter(|e| e.path().is_file())
+        .filter(|e| working_copy::is_processing_file(e.path()))
         .count()
 }
 
